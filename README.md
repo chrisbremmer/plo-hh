@@ -15,15 +15,13 @@ you study it.
 - **4-card PLO tables.** 5-card tables are recognised and left out.
 - A paid Claude plan: Pro or higher. Create an account at [claude.ai](https://claude.ai) and
   upgrade it there; plans are listed at [claude.com/pricing](https://claude.com/pricing). The
-  free plan does not work. This program uses a lot of the plan's allowance, so on a long
-  recording it may pause until your allowance resets, then carry on when you run it again.
+  free plan does not work.
 - A GTO Wizard account, for the upload at the end. Nobody has uploaded one of these files to
   GTO Wizard yet, so it is not confirmed that it accepts them.
 - A video file of your tables, recorded with [OBS](https://obsproject.com) or anything else,
   with every table fully visible and none overlapping. `.mp4` and `.mkv` both work. See
   [Recording tips](#recording-tips) before your next session.
-- For your first try, use a recording of a few minutes. It shows whether everything works
-  without using much of your plan.
+- For your first try, use a recording of a few minutes, to see that everything works.
 - About 15 minutes for the one-time setup, plus download time.
 
 Screenshots from your recording are sent to Claude to be read, including anything else that
@@ -196,10 +194,9 @@ When the program itself gives up, it prints one sentence starting `Stopped:`. Th
 
 - **`Claude Code isn't signed in`.** Type `claude` and press Enter. If it doesn't ask you to
   sign in, type `/login`. Sign in as in step 6 of [Set up](#set-up-once), then type `/exit`.
-- **`Claude won't take more requests for now`.** You have used up your Claude plan's allowance
-  for the moment. This program uses a lot of it: each hand sends Claude up to 48 screenshots.
-  Wait until the allowance resets (claude.ai shows when, under Settings, then Usage), then run
-  the same command again. It keeps what it has read and carries on.
+- **`Claude won't take more requests for now`.** Your Claude plan has reached its usage limit
+  for the moment. Wait until it resets (claude.ai shows when, under Settings, then Usage), then
+  run the same command again. It keeps what it has read and carries on.
 - **`There is no file called ...`.** The location of the recording was not typed exactly. Use
   the drag-and-drop in step 3 instead of typing it.
 - **`No poker tables found in the recording`.** If your four tables fill the screen two across
@@ -220,7 +217,7 @@ it (only once the program has stopped, since Ctrl+C also stops it), and paste it
   that name.
 - A hand that is already going when the recording starts, or still going when it stops, is
   skipped. Leave a few seconds either side.
-- Shorter recordings finish sooner and use less of your Claude plan.
+- Shorter recordings finish sooner.
 
 ## On a Mac
 
