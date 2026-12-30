@@ -17,9 +17,13 @@ you study it.
   upgrade it there; plans are listed at [claude.com/pricing](https://claude.com/pricing). The
   free plan does not work. This program uses a lot of the plan's allowance, so on a long
   recording it may pause until your allowance resets, then carry on when you run it again.
-- A GTO Wizard account, for the upload at the end.
-- A video file of your tables, recorded with [OBS](https://obsproject.com) or anything else.
-  `.mp4` and `.mkv` both work. See [Recording tips](#recording-tips) before your next session.
+- A GTO Wizard account, for the upload at the end. Nobody has uploaded one of these files to
+  GTO Wizard yet, so it is not confirmed that it accepts them.
+- A video file of your tables, recorded with [OBS](https://obsproject.com) or anything else,
+  with every table fully visible and none overlapping. `.mp4` and `.mkv` both work. See
+  [Recording tips](#recording-tips) before your next session.
+- For your first try, use a recording of a few minutes. It shows whether everything works
+  without using much of your plan.
 - About 15 minutes for the one-time setup, plus download time.
 
 Screenshots from your recording are sent to Claude to be read, including anything else that
@@ -180,7 +184,13 @@ fold that happened between two pictures. Look at those hands first when you skim
 - **`'uv' is not recognized`, `'claude' is not recognized`, or `Stopped: ffmpeg isn't
   installed, or this window was opened before it was`.** Close PowerShell, open a new window
   and try again. If it still says so, repeat that program's install step from
-  [Set up](#set-up-once).
+  [Set up](#set-up-once). If `claude` is still not recognized after that, paste the command
+  below, then close PowerShell and open a new window. It tells Windows where Claude Code was
+  installed.
+
+  ```powershell
+  [Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$HOME\.local\bin", "User")
+  ```
 
 When the program itself gives up, it prints one sentence starting `Stopped:`. The usual ones:
 
@@ -192,9 +202,9 @@ When the program itself gives up, it prints one sentence starting `Stopped:`. Th
   the same command again. It keeps what it has read and carries on.
 - **`There is no file called ...`.** The location of the recording was not typed exactly. Use
   the drag-and-drop in step 3 instead of typing it.
-- **`No poker tables found in the recording`.** Add `--grid 2x2` to the end of the command if
-  your four tables fill the screen two across and two down, or `--grid 1x1` for one
-  full-screen table.
+- **`No poker tables found in the recording`.** If your four tables fill the screen two across
+  and two down, press the Up arrow, type a space and then `--grid 2x2`, and press Enter. For
+  one full-screen table, use `--grid 1x1`.
 - **`The folder ... holds something else`.** If the folder it names ends in `.work`, delete it
   and run again. If it doesn't, leave it alone and ask.
 
