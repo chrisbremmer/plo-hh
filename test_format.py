@@ -1,9 +1,12 @@
 """The formatter must reproduce a known-good GTO Wizard hand history exactly.
 
-uv run --with pytest --with numpy --with pydantic pytest
+uv run --python 3.12 --with pytest --with numpy --with pydantic pytest
 """
 
 from datetime import UTC, datetime
+
+import numpy as np
+import pytest
 
 import plo_hh
 from plo_hh import Action, HandRead, Player, Post, Winner, best_omaha, describe, format_hand
@@ -134,6 +137,7 @@ def test_unfinished_and_headless_hands_are_flagged(monkeypatch):
     _, problems = fmt(hand, monkeypatch)
     assert any("ends before" in p for p in problems)
     assert any("partway" in p for p in problems)
+    assert len(problems) == 2  # the sums that can't add up in half a hand aren't listed too
 
 
 def test_duplicate_card_is_flagged(monkeypatch):
@@ -151,3 +155,163 @@ def test_omaha_uses_exactly_two_hole_cards():
     assert describe(best_omaha(["9h", "3h", "4d", "5s"], board)) == "a flush, Ace high"
     wheel = best_omaha(["As", "4c", "8d", "8s"], ["2h", "3d", "5c", "Kh", "Qs"])
     assert describe(wheel) == "a straight, Ace to Five"
+
+
+# ---------------------------------------------------------------- review findings
+# Each test below failed before the review fixes. A bad read must come back as a reason, never a traceback,
+# and a hand that cannot have happened must not reach the import file.
+
+
+def test_action_by_an_unknown_player_is_a_reason_not_a_crash(monkeypatch):
+    hand = example()
+    hand.actions[2] = act("preflop", "Zzyzx_0000", "call", 0.85)  # nobody seated is close
+    _, problems = fmt(hand, monkeypatch)
+    assert any("isn't seated" in p for p in problems)
+
+
+def test_unreadable_shown_card_is_a_reason_not_a_crash(monkeypatch):
+    for bad in ("?", ""):
+        hand = example()
+        hand.players[1].hole_cards = ["Qd", "9h", bad, bad]
+        _, problems = fmt(hand, monkeypatch)
+        assert any("unreadable" in p for p in problems)
+
+
+def test_read_with_no_players_is_a_reason_not_a_crash(monkeypatch):
+    hand = example()
+    hand.players = []
+    _, problems = fmt(hand, monkeypatch)
+    assert problems
+
+
+def test_short_all_in_is_a_call_whatever_the_read_called_it(monkeypatch):
+    hand = example()
+    hand.actions[-1] = act("flop", "lightweight5412", "raise", 3.22, all_in=True)
+    text, problems = fmt(hand, monkeypatch)
+    assert problems == []
+    assert text == EXPECTED  # not "raises €-2.28 to €3.22"
+
+
+def test_all_in_over_the_bet_is_a_raise_whatever_the_read_called_it(monkeypatch):
+    hand = example()
+    hand.players[1].stack_bb = bb(0.02 + 0.85 + 5.50)  # Nkokordelis: the flop shove is her stack
+    hand.actions[8] = act("flop", "Nkokordelis", "call", 5.50, all_in=True)
+    text, _ = fmt(hand, monkeypatch)
+    assert "Nkokordelis: raises €2.75 to €5.50 and is all-in" in text
+
+
+def test_raise_that_does_not_top_the_bet_is_flagged(monkeypatch):
+    hand = example()
+    hand.actions[1] = act("preflop", "lightweight5412", "raise", 0.25)  # "raises €0.00 to €0.25"
+    _, problems = fmt(hand, monkeypatch)
+    assert any("raise" in p for p in problems)
+
+
+def test_wrong_hero_name_is_one_clear_reason(monkeypatch):
+    monkeypatch.setattr(plo_hh, "CURRENCY", "€")
+    _, problems = format_hand(
+        example(), hand_id=1, table="T", hero="NotAtTable",
+        started=datetime(2026, 1, 11, tzinfo=UTC), ended=datetime(2026, 1, 11, tzinfo=UTC),
+    )  # fmt: skip
+    assert len(problems) == 1
+    assert "hero" in problems[0].lower()
+
+
+def test_hero_with_a_missing_hole_card_is_flagged(monkeypatch):
+    hand = example()
+    hand.hero = "okur"
+    hand.players[4].hole_cards = ["Ah", "Kd", "2c"]  # written as "Dealt to okur [Ah Kd 2c]"
+    _, problems = fmt(hand, monkeypatch)
+    assert any("hole cards" in p for p in problems)
+
+
+def test_player_who_neither_calls_nor_folds_is_flagged(monkeypatch):
+    hand = example()
+    del hand.actions[4]  # the big blind's fold was missed; he ends up "mucked" at showdown
+    _, problems = fmt(hand, monkeypatch)
+    assert any("OnlyFarm" in p for p in problems)
+
+
+@pytest.mark.xfail(strict=True, reason="known gap, not fixed yet")
+def test_sitting_out_player_who_acts_is_flagged(monkeypatch):
+    hand = example()
+    hand.actions.insert(0, act("preflop", "CrackCowboys", "call", 0.25))
+    _, problems = fmt(hand, monkeypatch)
+    assert any("CrackCowboys" in p for p in problems)
+
+
+@pytest.mark.xfail(strict=True, reason="known gap, not fixed yet")
+def test_blind_bigger_than_the_stack_is_flagged(monkeypatch):
+    hand = example()
+    hand.players[2].stack_bb = bb(0.10)  # OnlyFarm posts €0.02 + €0.25 from a €0.10 stack
+    _, problems = fmt(hand, monkeypatch)
+    assert any("stack" in p for p in problems)
+
+
+def test_board_dealt_after_everyone_folded_is_flagged(monkeypatch):
+    hand = example()
+    hand.actions = [
+        act("preflop", n, "fold") for n in ("okur", "lightweight5412", "321MeinsTV", "Nkokordelis")
+    ]
+    hand.winners, hand.board = [], ["Td", "2s", "7c"]  # the previous hand's flop, still on screen
+    for p in hand.players:
+        p.hole_cards = []
+    _, problems = fmt(hand, monkeypatch)
+    assert any("board" in p for p in problems)
+
+
+def test_pot_awarded_to_the_worse_shown_hand_is_flagged(monkeypatch):
+    hand = example()
+    hand.winners = [Winner(player="Nkokordelis", amount_bb=bb(8.87))]  # a pair beats two pairs
+    _, problems = fmt(hand, monkeypatch)
+    assert any("Nkokordelis" in p for p in problems)
+
+
+def test_short_stack_cannot_win_more_than_the_main_pot(monkeypatch):
+    hand = example()
+    hand.actions[7] = act("flop", "321MeinsTV", "call", 2.75)
+    hand.actions.append(act("flop", "321MeinsTV", "call", 5.50))
+    # €17.12 in the middle, but lightweight5412's €4.09 can only win the €12.56 main pot
+    hand.winners = [Winner(player="lightweight5412", amount_bb=bb(16.50))]
+    _, problems = fmt(hand, monkeypatch)
+    assert any("lightweight5412" in p for p in problems)
+
+
+def test_idle_stretch_does_not_starve_the_hand_of_frames():
+    rng = np.random.default_rng(0)
+    busy = rng.integers(0, 255, (100, 8, 8), dtype=np.uint8)  # a hand: every frame differs
+    idle = np.repeat(busy[-1:], 2000, axis=0)  # then the table sits empty for 17 minutes
+    picked = plo_hh.keyframes(np.concatenate([busy, idle]), first=10)
+    assert len(picked) <= plo_hh.MAX_HAND_FRAMES
+    assert picked[0] >= 10 and picked[-1] == 10 + 2099  # counted from `first`; the end is kept
+    assert sum(i < 110 for i in picked) >= plo_hh.MAX_HAND_FRAMES - 2  # it used to keep 3
+
+
+def test_short_hand_keeps_every_changed_frame():
+    rng = np.random.default_rng(0)
+    grey = rng.integers(0, 255, (30, 8, 8), dtype=np.uint8)
+    assert plo_hh.keyframes(grey) == list(range(30))
+
+
+def test_player_all_in_on_the_blind_owes_nothing_more(monkeypatch):
+    hand = example()
+    post = next(p for p in hand.posts if p.kind == "big_blind")
+    seat = next(p for p in hand.players if p.name == post.player)
+    seat.stack_bb = bb(hand.ante_chips) + post.amount_bb  # the ante and the blind are all of it
+    hand.actions = [a for a in hand.actions if a.player != seat.name]
+    _, problems = fmt(hand, monkeypatch)
+    assert not any("neither calls nor folds" in p and seat.name in p for p in problems)
+
+
+def test_failed_requests_are_sorted_into_stop_the_run_or_skip_the_hand():
+    assert isinstance(plo_hh.failure("Invalid API key · Please run /login"), plo_hh.GiveUp)
+    assert isinstance(plo_hh.failure("Claude AI usage limit reached|1767139200"), plo_hh.GiveUp)
+    assert isinstance(plo_hh.failure("Prompt is too long"), plo_hh.ClaudeError)
+    assert isinstance(plo_hh.failure("429 rate_limit_error: rate limit"), plo_hh.ClaudeError)
+    assert "carry on" in str(plo_hh.failure("Claude AI usage limit reached"))
+
+
+def test_hand_start_requests_overlap_by_one_thumbnail():
+    frames = plo_hh.TableFrames(folder=None, count=plo_hh.THUMB_EVERY * 150)
+    assert plo_hh.start_windows(frames) == [0, 59, 118]
+    assert plo_hh.start_windows(plo_hh.TableFrames(folder=None, count=2)) == [0]
