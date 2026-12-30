@@ -18,6 +18,10 @@ Hands that pass the checks go to <recording>.gtow.txt. Everything else (hands cu
 start or end of the recording, 5-card tables, reads that don't add up) goes to
 <recording>.skipped.txt with the reason, so nothing wrong lands in the import file unnoticed.
 
+Frames and Claude's answers are kept in <recording>.work until a run finishes, so a run that
+was stopped (a usage limit, Ctrl-C) carries on from where it was when the same command is run
+again.
+
 Claude access, either of:
   - Claude Code installed and signed in (`claude` on PATH): uses your Claude subscription.
   - The Anthropic API: `ant auth login`, or set ANTHROPIC_API_KEY. Billed per use.
@@ -35,6 +39,7 @@ import sys
 import tempfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import combinations
@@ -42,7 +47,7 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 
 API_MODEL = "claude-opus-5-6"
 CLAUDE_CODE_MODEL = "opus"
@@ -58,6 +63,9 @@ GREY_SIZE = (256, 176)
 CHANGE_DELTA = 25  # grey-level change that counts as a changed pixel
 CHANGE_FRACTION = 0.004  # an action tag or a chip stack changing is a small area
 TABLE_PAD = 0.01  # tables are cropped slightly generously
+# ClubWPT Gold takes 5% of the pot up to 0.50/1 and 4% above, capped by stake and players:
+# https://support.clubwptgold.com/portal/en/kb/articles/fee-structure
+MAX_RAKE = 0.05
 LOCATE_WIDTH = 1456  # Claude sees a 16:9 frame at this width without resizing it
 
 Street = Literal["preflop", "flop", "turn", "river"]
@@ -212,6 +220,40 @@ SYSTEM = (
 # ---------------------------------------------------------------- talking to Claude
 
 
+class GiveUp(Exception):
+    """The run can't go on. The message is one sentence the user can act on."""
+
+
+class ClaudeError(Exception):
+    """One request to Claude failed; the rest of the run can go on."""
+
+
+gave_up: list[GiveUp] = []  # once something ends the run, requests still queued don't start
+
+
+def failure(text: str, api: bool = False) -> Exception:
+    """Sort a failed request: does it end the run (no sign-in, no usage left) or just itself?"""
+    text = " ".join(text.split())[:300]
+    low = text.lower()
+    if any(s in low for s in ("/login", "logged in", "api key", "api-key", "authentication")):
+        if api:
+            return GiveUp(
+                f"No Claude access found ({text}). Install Claude Code and sign in as the README "
+                "shows, or for the API run ant auth login or set ANTHROPIC_API_KEY. Then run the "
+                "same command again."
+            )
+        return GiveUp(
+            f"Claude Code isn't signed in ({text}). Type claude and press Enter, sign in, type "
+            "/exit, then run the same command again."
+        )
+    if any(s in low for s in ("usage limit", "rate limit", "rate_limit", "credit balance")):
+        return GiveUp(
+            f"Claude won't take more requests for now ({text}). That is usually your plan's usage "
+            "limit: wait for it to reset, then run the same command again to carry on from here."
+        )
+    return ClaudeError(text)
+
+
 def image_block(path: Path) -> dict:
     data = base64.standard_b64encode(path.read_bytes()).decode("ascii")
     return {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": data}}
@@ -228,34 +270,52 @@ def pick_backend(choice: str) -> str:
 def ask[T: BaseModel](content: list[dict], answer: type[T], backend: str, cache: Path) -> T:
     """One question to Claude, answered as `answer`. Answers are kept in the work folder."""
     if cache.exists():
-        return answer.model_validate_json(cache.read_text())
+        try:
+            return answer.model_validate_json(cache.read_text(encoding="utf-8"))
+        except ValueError:
+            pass  # cut short when an earlier run was stopped: ask again
     last: Exception | None = None
     for _ in range(2):  # a schema miss or a garbled reply is worth one more try
+        if gave_up:
+            raise gave_up[0]
         try:
             call = ask_claude_code if backend == "claude-code" else ask_api
             result = call(content, answer)
-            cache.write_text(result.model_dump_json(indent=2))
-            return result
-        except (RuntimeError, ValidationError, ValueError) as e:
+        except GiveUp as e:
+            gave_up.append(e)
+            raise
+        except (ClaudeError, ValueError) as e:
             last = e
-    raise RuntimeError(f"{cache.stem}: {last}")
+            continue
+        part = cache.with_name(cache.name + ".part")  # never leave half an answer behind
+        part.write_text(result.model_dump_json(indent=2), encoding="utf-8")
+        part.replace(cache)
+        return result
+    raise ClaudeError(f"{cache.stem}: {last}")
 
 
 def ask_api[T: BaseModel](content: list[dict], answer: type[T]) -> T:
     import anthropic
 
-    response = anthropic.Anthropic().beta.messages.parse(
-        model=API_MODEL,
-        max_tokens=16000,
-        system=SYSTEM,
-        output_config={"effort": "high"},
-        betas=["server-side-fallback-2026-07-01"],
-        fallbacks="default",  # if a safety filter declines, the API retries on another model
-        messages=[{"role": "user", "content": content}],
-        output_format=answer,
-    )
+    try:
+        response = anthropic.Anthropic().beta.messages.parse(
+            model=API_MODEL,
+            max_tokens=16000,
+            system=SYSTEM,
+            output_config={"effort": "high"},
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",  # if a safety filter declines, the API retries on another model
+            messages=[{"role": "user", "content": content}],
+            output_format=answer,
+        )
+    except anthropic.AuthenticationError as e:
+        raise failure(f"authentication: {e}", api=True) from None
+    except anthropic.APIError as e:
+        raise failure(str(e), api=True) from None
+    except TypeError as e:  # how the SDK reports that it found no key and no sign-in
+        raise failure(f"authentication: {e}", api=True) from None
     if response.stop_reason != "end_turn" or response.parsed_output is None:
-        raise RuntimeError(f"no usable answer (stop_reason={response.stop_reason})")
+        raise ClaudeError(f"no usable answer (stop_reason={response.stop_reason})")
     return response.parsed_output
 
 
@@ -263,16 +323,22 @@ def ask_claude_code[T: BaseModel](content: list[dict], answer: type[T]) -> T:
     """Headless Claude Code with images over stream-json; uses the signed-in subscription."""
     message = {"type": "user", "message": {"role": "user", "content": content}}
     cmd = [
-        "claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+        shutil.which("claude") or "claude",  # the full path: Windows won't run a bare name
+        "-p", "--input-format", "stream-json", "--output-format", "stream-json",
         "--verbose", "--json-schema", json.dumps(answer.model_json_schema()),
         "--tools", "", "--no-session-persistence", "--model", CLAUDE_CODE_MODEL,
         "--system-prompt", SYSTEM,
     ]  # fmt: skip
-    with tempfile.TemporaryDirectory() as cwd:  # keep any project instructions out of it
-        proc = subprocess.run(
-            cmd, input=json.dumps(message) + "\n", capture_output=True, text=True, cwd=cwd,
-            timeout=900,
-        )  # fmt: skip
+    try:
+        with tempfile.TemporaryDirectory() as cwd:  # keep any project instructions out of it
+            proc = subprocess.run(
+                cmd, input=json.dumps(message) + "\n", capture_output=True, cwd=cwd, timeout=900,
+                encoding="utf-8", errors="replace",  # not the Windows code page
+            )  # fmt: skip
+    except subprocess.TimeoutExpired:
+        raise ClaudeError("no answer within 15 minutes") from None
+    except OSError as e:
+        raise GiveUp(f"Claude Code could not be started ({e}).") from None
     result = None
     for line in proc.stdout.splitlines():
         try:
@@ -282,9 +348,11 @@ def ask_claude_code[T: BaseModel](content: list[dict], answer: type[T]) -> T:
         if isinstance(event, dict) and event.get("type") == "result":
             result = event
     if result is None:
-        raise RuntimeError(f"claude -p produced no result: {proc.stderr.strip()[:300]}")
-    if result.get("is_error") or result.get("structured_output") is None:
-        raise RuntimeError(f"claude -p failed: {str(result.get('result'))[:300]}")
+        raise failure(proc.stderr.strip() or "Claude Code returned nothing")
+    if result.get("is_error"):
+        raise failure(str(result.get("result")))
+    if result.get("structured_output") is None:
+        raise ClaudeError(f"answer not in the asked form: {str(result.get('result'))[:200]}")
     return answer.model_validate(result["structured_output"])
 
 
@@ -300,18 +368,21 @@ class Video:
 
 
 def probe(path: Path) -> Video:
-    out = subprocess.run(
-        [
-            "ffprobe", "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "stream=width,height:format=duration", "-of", "json", str(path),
-        ],
-        capture_output=True, text=True, check=True,
-    ).stdout  # fmt: skip
-    data = json.loads(out)
-    stream = data["streams"][0]
-    return Video(
-        path, int(stream["width"]), int(stream["height"]), float(data["format"]["duration"])
-    )
+    try:
+        out = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=width,height:format=duration", "-of", "json", str(path),
+            ],
+            capture_output=True, text=True, check=True,
+        ).stdout  # fmt: skip
+        data = json.loads(out)
+        stream = data["streams"][0]
+        return Video(
+            path, int(stream["width"]), int(stream["height"]), float(data["format"]["duration"])
+        )
+    except (subprocess.CalledProcessError, LookupError, ValueError):
+        raise GiveUp(f"{path.name} isn't a video file that ffmpeg can read.") from None
 
 
 def locate_tables(video: Video, work: Path, backend: str) -> list[Box]:
@@ -355,18 +426,26 @@ def grid_tables(video: Video, grid: str) -> list[Box]:
 @dataclass
 class TableFrames:
     folder: Path
-    count: int
-    grey: np.ndarray  # count x H x W, for spotting changes
+    count: int  # frames, at FPS
 
     def frame(self, i: int) -> Path:
         return self.folder / f"f{i + 1:05d}.jpg"
 
-    def thumb(self, i: int) -> Path:
-        return self.folder / f"t{i + 1:05d}.jpg"
+    def thumb(self, k: int) -> Path:  # thumbnail k shows frame k * THUMB_EVERY
+        return self.folder / f"t{k + 1:05d}.jpg"
+
+    def grey(self, first: int, last: int) -> np.ndarray:
+        """Tiny grey copies of frames first..last, for spotting changes. Read a hand at a time:
+        an hour of one table is 300 MB."""
+        gw, gh = GREY_SIZE
+        raw = np.fromfile(
+            self.folder / "grey.raw", np.uint8, (last - first + 1) * gw * gh, offset=first * gw * gh
+        )
+        return raw.reshape(-1, gh, gw)
 
 
 def cut_table(video: Video, box: Box, folder: Path) -> TableFrames:
-    """One ffmpeg pass: reading frames, thumbnails and tiny grey frames, all at FPS."""
+    """One ffmpeg pass: reading frames and tiny grey frames at FPS, a thumbnail of every 3rd."""
     folder.mkdir(parents=True, exist_ok=True)
     gw, gh = GREY_SIZE
     raw = folder / "grey.raw"
@@ -375,7 +454,7 @@ def cut_table(video: Video, box: Box, folder: Path) -> TableFrames:
         graph = (
             f"[0:v]crop={w}:{h}:{box.x0}:{box.y0},fps={FPS},split=3[a][b][c];"
             f"[a]scale={READ_WIDTH}:-2:flags=lanczos[full];"
-            f"[b]scale={THUMB_WIDTH}:-2[thumb];"
+            f"[b]select='not(mod(n,{THUMB_EVERY}))',scale={THUMB_WIDTH}:-2[thumb];"
             f"[c]scale={gw}:{gh},format=gray[grey]"
         )
         tmp = folder / "grey.part"
@@ -383,51 +462,64 @@ def cut_table(video: Video, box: Box, folder: Path) -> TableFrames:
             [
                 "ffmpeg", "-v", "error", "-y", "-i", str(video.path), "-filter_complex", graph,
                 "-map", "[full]", "-q:v", "3", str(folder / "f%05d.jpg"),
-                "-map", "[thumb]", "-q:v", "4", str(folder / "t%05d.jpg"),
+                "-map", "[thumb]", "-fps_mode", "vfr", "-q:v", "4", str(folder / "t%05d.jpg"),
                 "-map", "[grey]", "-f", "rawvideo", str(tmp),
             ],
             check=True,
         )  # fmt: skip
-        tmp.rename(raw)
-    grey = np.fromfile(raw, np.uint8).reshape(-1, gh, gw)
-    count = min(len(grey), len(list(folder.glob("f*.jpg"))))
-    return TableFrames(folder, count, grey[:count])
+        tmp.replace(raw)
+    count = min(raw.stat().st_size // (gw * gh), len(list(folder.glob("f*.jpg"))))
+    return TableFrames(folder, count)
 
 
-def hand_starts(frames: TableFrames, backend: str) -> list[int]:
-    """Frame indexes (at FPS) where a new hand begins on this table."""
-    thumbs = list(range(0, frames.count, THUMB_EVERY))
-    starts: set[int] = set()
-    step = THUMBS_PER_CALL - 1  # windows share one frame, so a start on the seam isn't missed
-    for n, lo in enumerate(range(0, max(len(thumbs) - 1, 1), step)):
-        window = thumbs[lo : lo + THUMBS_PER_CALL]
-        content: list[dict] = []
-        for k, i in enumerate(window, start=lo):
-            content += [{"type": "text", "text": f"Frame {k}"}, image_block(frames.thumb(i))]
-        content.append({"type": "text", "text": STARTS_PROMPT.format(step=THUMB_EVERY / FPS)})
-        found = ask(content, HandStarts, backend, frames.folder / f"starts-{n}.json")
-        starts |= {thumbs[k] for k in found.new_hand_frames if lo < k < lo + len(window)}
-    return sorted(starts)
+def start_windows(frames: TableFrames) -> list[int]:
+    """The first thumbnail of each request for hand starts. Neighbouring requests share one
+    thumbnail, so a start on the seam isn't missed."""
+    thumbs = len(range(0, frames.count, THUMB_EVERY))
+    return list(range(0, max(thumbs - 1, 1), THUMBS_PER_CALL - 1))
 
 
-def keyframes(frames: TableFrames, first: int, last: int) -> list[int]:
-    """Frames in [first, last] where something on the table changed, at most MAX_HAND_FRAMES."""
-    picked = [first]
-    prev = frames.grey[first].astype(np.int16)
-    for i in range(first + 1, last + 1):
-        grey = frames.grey[i].astype(np.int16)
-        if float((np.abs(grey - prev) > CHANGE_DELTA).mean()) > CHANGE_FRACTION:
+def hand_starts(frames: TableFrames, lo: int, backend: str) -> set[int]:
+    """Frame indexes (at FPS) where a new hand begins, among the thumbnails from `lo` on."""
+    thumbs = len(range(0, frames.count, THUMB_EVERY))
+    window = range(lo, min(lo + THUMBS_PER_CALL, thumbs))
+    content: list[dict] = []
+    for k in window:
+        content += [{"type": "text", "text": f"Frame {k}"}, image_block(frames.thumb(k))]
+    content.append({"type": "text", "text": STARTS_PROMPT.format(step=THUMB_EVERY / FPS)})
+    cache = frames.folder / f"starts-{lo // (THUMBS_PER_CALL - 1)}.json"
+    found = ask(content, HandStarts, backend, cache)
+    return {k * THUMB_EVERY for k in found.new_hand_frames if lo < k < window.stop}
+
+
+def keyframes(grey: np.ndarray, first: int = 0) -> list[int]:
+    """Frames where something on the table changed, at most MAX_HAND_FRAMES. `grey` holds one
+    hand's frames; the numbers returned count from `first`."""
+    last = len(grey) - 1
+    picked = [0]
+    prev = grey[0].astype(np.int16)
+    for i in range(1, last + 1):
+        cur = grey[i].astype(np.int16)
+        if float((np.abs(cur - prev) > CHANGE_DELTA).mean()) > CHANGE_FRACTION:
             picked.append(i)
-            prev = grey
+            prev = cur
     if picked[-1] != last:
         picked.append(last)  # the final state shows the showdown / pot award
-    if len(picked) <= MAX_HAND_FRAMES:
-        return picked
-    # Too many: a long hand, or the pulsing "your turn" glow changing every frame. Keep the
-    # last change in each equal slice of time, so no street (or the showdown) is thinned away.
-    span = last - first + 1
-    latest = {(i - first) * MAX_HAND_FRAMES // span: i for i in picked}
-    return sorted(latest.values())
+    if len(picked) > MAX_HAND_FRAMES:
+        # Too many: a long hand, or the pulsing "your turn" glow changing every frame. Keep the
+        # last change in each equal slice of time, so no street (or the showdown) is thinned
+        # away. The slices are as fine as the limit allows: only slices with a change in them
+        # count, so a table sitting idle after the hand doesn't use the limit up.
+        changed = np.array(picked)
+        slices = used = 0
+        for n in range(MAX_HAND_FRAMES, len(grey) + 1):
+            now = len(np.unique(changed * n // len(grey)))
+            if used < now <= MAX_HAND_FRAMES:
+                slices, used = n, now
+            if used == MAX_HAND_FRAMES:
+                break
+        picked = sorted({i * slices // len(grey): i for i in picked}.values())
+    return [first + i for i in picked]
 
 
 # ---------------------------------------------------------------- Omaha hand names
@@ -528,6 +620,9 @@ def format_hand(
 ) -> tuple[str, list[str]]:
     """GTO Wizard hand history text, plus the reasons (if any) it shouldn't be trusted."""
     problems: list[str] = []
+    cut_off: list[str] = []  # the recording missed part of the hand
+    if not hand.players:
+        return "", ["no players read"]
     bb = hand.big_blind_chips or 1.0
 
     def chips(x_bb: float) -> float:
@@ -549,14 +644,15 @@ def format_hand(
     seen = Counter(board + [c for p in hand.players for c in p.hole_cards])
     if dupes := [c for c, n in seen.items() if n > 1]:
         problems.append(f"card read twice: {' '.join(dupes)}")
-    if bad := [c for c in seen if not re.fullmatch(r"[2-9TJQKA][hdcs]", c)]:
+    bad = [c for c in seen if not re.fullmatch(r"[2-9TJQKA][hdcs]", c)]
+    if bad:
         problems.append(f"unreadable card: {' '.join(bad)}")
     if len(board) not in (0, 3, 4, 5):
         problems.append(f"board has {len(board)} cards")
     if len(seated) != len(set(seated)):
         problems.append("two players read with the same name")
     if not hand.starts_at_deal:
-        problems.append("the recording starts partway through this hand")
+        cut_off.append("the recording starts partway through this hand")
 
     seat = {p.name: i for i, p in enumerate(hand.players, start=1)}
     stack = {p.name: chips(p.stack_bb) for p in hand.players}
@@ -599,11 +695,22 @@ def format_hand(
         roles.setdefault(who, label)
         total_in[who] = total_in.get(who, 0) + amount
         street_in[who] = street_in.get(who, 0) + amount
+    all_in = {who for who in dealt_in if stack[who] - total_in[who] < 0.011}  # on the ante or blind
     lines.append("*** HOLE CARDS ***")
     hero_name = hero or hand.hero
-    hero_p = next((p for p in hand.players if hero_name and p.name == name(hero_name)), None)
-    if dealt_to and hero_p and hero_p.hole_cards:
-        lines.append(f"Dealt to {hero_p.name} [{' '.join(hero_p.hole_cards)}]")
+    hero_p = None
+    if hero_name:
+        match = (
+            [hero_name] if hero_name in seated else difflib.get_close_matches(hero_name, seated, 1)
+        )
+        hero_p = next((p for p in hand.players if p.name in match), None)
+        if hero_p is None:
+            problems.append(f"hero {hero_name!r} is not at this table")
+    if hero_p and not hero_p.sitting_out:
+        if len(hero_p.hole_cards) != hand.hole_cards_per_player:
+            problems.append(f"not all hole cards read for {hero_p.name}")
+        if dealt_to and hero_p.hole_cards:
+            lines.append(f"Dealt to {hero_p.name} [{' '.join(hero_p.hole_cards)}]")
 
     # ---- streets
     folded: dict[str, Street] = {}
@@ -618,6 +725,8 @@ def format_hand(
                 if by_street[street]:
                     problems.append(f"{street} action without a {street} card")
                 break
+            if sum(who not in folded for who in dealt_in) < 2:
+                problems.append(f"board shows a {street} after everyone else folded")
             pot += sum(street_in.values())
             street_in = dict.fromkeys(street_in, 0.0)
             if street == "flop":
@@ -648,19 +757,30 @@ def format_hand(
                 continue
             total_in[who] = round(total_in.get(who, 0) + added, 2)
             left = stack.get(who, 0) - total_in[who]
-            if left < -0.011:
+            if who in stack and left < -0.011:
                 problems.append(
                     f"{street}: {who} puts in more than their {money(stack[who])} stack"
                 )
-            all_in = " and is all-in" if a.all_in or abs(left) < 0.011 else ""
-            if a.action == "call":
-                lines.append(f"{who}: calls {money(added)}{all_in}")
-            elif a.action == "bet" and top == 0:
-                lines.append(f"{who}: bets {money(added)}{all_in}")
+            if a.all_in or abs(left) < 0.011:
+                all_in.add(who)
+            suffix = " and is all-in" if who in all_in else ""
+            # The amounts decide the wording: an all-in for less than the bet is a call and one
+            # for more is a raise, whichever tag the client showed.
+            if to <= top + 0.001:
+                if a.action != "call" and who not in all_in:
+                    problems.append(
+                        f"{street}: {who} raises to {money(to)}, not above the {money(top)} bet"
+                    )
+                lines.append(f"{who}: calls {money(added)}{suffix}")
+            elif top == 0:
+                lines.append(f"{who}: bets {money(added)}{suffix}")
             else:
-                lines.append(f"{who}: raises {money(to - top)} to {money(to)}{all_in}")
+                lines.append(f"{who}: raises {money(to - top)} to {money(to)}{suffix}")
             street_in[who] = to
             top = max(top, to)
+        for who in dealt_in:  # a missed fold leaves a player in the hand without the chips
+            if who not in folded and who not in all_in and street_in[who] < top - 0.001:
+                problems.append(f"{street}: {who} neither calls nor folds")
         # Uncalled bet: the street's top bet beyond what anyone else put in. Checked on every
         # street, since after an all-in the later streets are dealt with no more betting.
         if street_in:
@@ -681,14 +801,14 @@ def format_hand(
     if len(live) == 1 and not won:
         won[live[0]] = pot
     if not won:
-        problems.append("the recording ends before this hand does")
+        cut_off.append("the recording ends before this hand does")
     # The client's win amount can include the winner's own uncalled bet coming back; a hand
     # history counts only the pot.
     if returned_to in won and sum(won.values()) > pot + 0.011:
         won[returned_to] = round(won[returned_to] - returned, 2)
     collected = round(sum(won.values()), 2)
     rake = round(pot - collected, 2)
-    if won and not -0.011 <= rake <= pot * 0.1 + 0.011:
+    if won and not -0.011 <= rake <= pot * MAX_RAKE + 0.02:
         problems.append(
             f"the bets add up to a {money(pot)} pot but the winners collected {money(collected)}"
         )
@@ -696,9 +816,25 @@ def format_hand(
     if loose := [n for n in won if n in folded]:
         problems.append(f"pot awarded to a player who folded: {', '.join(loose)}")
 
+    for who, amount in won.items():  # nobody wins more than their own chips matched
+        most = sum(min(v, total_in.get(who, 0)) for v in total_in.values())
+        if amount > most + 0.011:
+            problems.append(f"{who} collected {money(amount)} but could win at most {money(most)}")
+
     shown = [p for p in hand.players if p.hole_cards and p.name in live]
     showdown = bool(won) and len(live) > 1
-    made = {p.name: describe(best_omaha(p.hole_cards, board)) for p in shown}
+    scores = {
+        p.name: s for p in shown if not bad and (s := best_omaha(p.hole_cards, board)) is not None
+    }
+    made = {p.name: describe(scores.get(p.name)) for p in shown}
+    if showdown and len(board) == 5:
+        for who in won:
+            better = [
+                n for n, s in scores.items()
+                if who in scores and s > scores[who] and total_in[n] >= total_in[who] - 0.011
+            ]  # fmt: skip
+            if better:
+                problems.append(f"{who} is paid but {better[0]} shows a better hand")
     if showdown:
         if short := [p.name for p in shown if len(p.hole_cards) != hand.hole_cards_per_player]:
             problems.append(f"not all hole cards read for {', '.join(short)}")
@@ -738,7 +874,8 @@ def format_hand(
         else:
             result = "mucked"
         lines.append(f"Seat {seat[p.name]}: {p.name} {tags}{result}")
-    return "\n".join(lines) + "\n", problems
+    # Half a hand can't add up, so being cut off is the whole reason it is left out.
+    return "\n".join(lines) + "\n", cut_off or problems
 
 
 # ---------------------------------------------------------------- putting it together
@@ -757,117 +894,232 @@ def say(text: str) -> None:
     print(text, file=sys.stderr, flush=True)
 
 
-def main() -> int:
+def grid_arg(text: str) -> str:
+    if not re.fullmatch(r"[1-9]\d?x[1-9]\d?", text.lower()):
+        raise argparse.ArgumentTypeError("write it as COLUMNSxROWS, for example 2x2")
+    return text.lower()
+
+
+def claim(work: Path, video: Video, grid: str | None) -> None:
+    """A work folder holds one recording's frames and reads. Another recording must not pick
+    them up, and the folder is deleted after a clean run, so it must be this script's own."""
+    tag = work / "recording.json"
+    mine = json.dumps({"name": video.path.name, "bytes": video.path.stat().st_size, "grid": grid})
+    if tag.exists():
+        fresh = tag.read_text(encoding="utf-8") == mine
+    else:
+        fresh = not any(work.iterdir())
+    if not fresh:
+        raise GiveUp(
+            f"The folder {work} holds something else: the reads of another recording or table "
+            "layout, or files this script didn't make. Delete it, or choose another folder with "
+            "--work-dir, then run again."
+        )
+    tag.write_text(mine, encoding="utf-8")
+
+
+@contextmanager
+def workers(count: int):
+    """A thread pool that drops its queued work once the run has failed or Ctrl-C was pressed."""
+    pool = ThreadPoolExecutor(count)
+    try:
+        yield pool
+    except BaseException as e:
+        gave_up.append(e if isinstance(e, GiveUp) else GiveUp("stopped"))
+        raise
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
+def run() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("video", type=Path, help="screen recording of the tables (mp4, mkv, mov...)")
+    ap.add_argument("video", nargs="+", help="screen recording of the tables (mp4, mkv, mov...)")
     ap.add_argument("-o", "--output", type=Path, help="default: <video name>.gtow.txt")
     ap.add_argument("--hero", help="your screen name, if it isn't picked up from the table")
     ap.add_argument("--no-dealt-to", action="store_true", help="leave out the 'Dealt to' line")
-    ap.add_argument("--grid", metavar="COLSxROWS", help="tables tile the whole frame evenly, "
-                    "e.g. 2x2 or 1x1; skips asking Claude where the tables are")  # fmt: skip
+    ap.add_argument("--grid", metavar="COLSxROWS", type=grid_arg, help="tables tile the whole "
+                    "frame evenly, e.g. 2x2 or 1x1; skips asking Claude where the tables are")  # fmt: skip
     ap.add_argument("--backend", choices=["auto", "claude-code", "api"], default="auto")
     ap.add_argument("--jobs", type=int, default=4, help="Claude requests at once (default 4)")
-    ap.add_argument("--work-dir", type=Path, help="keep frames and Claude's raw reads here; "
-                    "a second run with the same folder reuses them")  # fmt: skip
+    ap.add_argument("--work-dir", type=Path, help="where frames and Claude's raw reads are kept, "
+                    "and kept afterwards. Default: <video name>.work beside the result, deleted "
+                    "after a run that finished")  # fmt: skip
     args = ap.parse_args()
 
+    video_path = Path(" ".join(args.video))  # a file name with spaces, typed without quotes
+    if not video_path.is_file():
+        raise GiveUp(
+            f"There is no file called {video_path}. Check the name, or drag the recording onto "
+            "this window to paste its full name."
+        )
     for tool in ("ffmpeg", "ffprobe"):
         if not shutil.which(tool):
-            ap.error(f"{tool} not found; install ffmpeg first (macOS: brew install ffmpeg)")
-    if not args.video.is_file():
-        ap.error(f"no such file: {args.video}")
+            raise GiveUp(
+                f"{tool} isn't installed, or this window was opened before it was. Install it as "
+                "the README shows, open a new terminal window and run the same command again."
+            )
     backend = pick_backend(args.backend)
     if backend == "claude-code" and not shutil.which("claude"):
-        ap.error("claude not found; install Claude Code or use --backend api")
-    output = args.output or args.video.with_suffix(".gtow.txt")
+        raise GiveUp("Claude Code isn't installed. Install it as the README shows, then run again.")
+    output = args.output or video_path.with_suffix(".gtow.txt")
     skipped_path = output.with_name(
         output.name.removesuffix(".txt").removesuffix(".gtow") + ".skipped.txt"
     )
-
-    with tempfile.TemporaryDirectory() as tmp:
-        work = args.work_dir or Path(tmp)
+    work = args.work_dir or output.with_name(video_path.stem + ".work")
+    try:  # find out now, not after an hour of reading, that the result can't be saved
+        output.parent.mkdir(parents=True, exist_ok=True)
+        tempfile.TemporaryFile(dir=output.parent).close()
         work.mkdir(parents=True, exist_ok=True)
-        video = probe(args.video)
-        t0 = recording_start(video)
-        say(f"{args.video.name}: {video.duration:.0f}s, reading with {backend}")
+    except OSError as e:
+        raise GiveUp(
+            f"Can't save files in {output.parent} or {work} ({e.strerror}). Choose another place "
+            "for the result with -o."
+        ) from None
 
+    video = probe(video_path)
+    claim(work, video, args.grid)
+    t0 = recording_start(video)
+    say(f"{video_path.name}: {video.duration:.0f}s, reading with {backend}")
+
+    with workers(args.jobs) as pool:
         boxes = grid_tables(video, args.grid) if args.grid else locate_tables(video, work, backend)
         if not boxes:
-            say("No poker tables found. Try --grid 1x1 (one table) or --grid 2x2.")
-            return 1
-        say(f"{len(boxes)} table(s) found")
+            raise GiveUp(
+                "No poker tables found in the recording. If the tables fill the screen in an even "
+                "grid, add --grid 2x2 to the command (--grid 1x1 for a single table)."
+            )
+        say(f"{len(boxes)} table(s) found, cutting out their frames")
+        tables = list(pool.map(
+            lambda nb: cut_table(video, nb[1], work / f"table{nb[0]}"),
+            enumerate(boxes, start=1),
+        ))  # fmt: skip
+        windows = [(n, lo) for n, table in enumerate(tables) for lo in start_windows(table)]
+        say(f"looking for where hands start ({len(windows)} request(s))")
+        found = list(pool.map(lambda w: hand_starts(tables[w[0]], w[1], backend), windows))
 
-        with ThreadPoolExecutor(args.jobs) as pool:
-            tables = list(pool.map(
-                lambda nb: cut_table(video, nb[1], work / f"table{nb[0]}"),
-                enumerate(boxes, start=1),
-            ))  # fmt: skip
-            starts = list(pool.map(lambda t: hand_starts(t, backend), tables))
+        jobs: list[tuple[int, int, int]] = []  # (table number, first frame, last frame)
+        lead = THUMB_EVERY  # the deal happened somewhere before the frame that showed it
+        for n, table in enumerate(tables):
+            starts = set().union(*(f for (t, _), f in zip(windows, found, strict=True) if t == n))
+            # The recording may open right on a deal, so its first stretch is read too;
+            # if that hand was already under way, the read says so and it is left out.
+            begins = [0] + sorted(b for b in starts if b > lead)
+            ends = begins[1:] + [table.count - 1]
+            jobs += [
+                (n + 1, max(0, b - lead), e)
+                for b, e in zip(begins, ends, strict=True)
+                if e - b >= 2 * FPS
+            ]
+        say(f"{len(jobs)} hand(s) to read")
 
-            jobs: list[tuple[int, int, int]] = []  # (table number, first frame, last frame)
-            for n, (table, begins) in enumerate(zip(tables, starts, strict=False), start=1):
-                lead = THUMB_EVERY  # the deal happened somewhere before the frame that showed it
-                # The recording may open right on a deal, so its first stretch is read too;
-                # if that hand was already under way, the read says so and it is left out.
-                begins = [0] + [b for b in begins if b > lead]
-                ends = begins[1:] + [table.count - 1]
-                jobs += [
-                    (n, max(0, b - lead), e)
-                    for b, e in zip(begins, ends, strict=False)
-                    if e - b >= 2 * FPS
+        def read(job: tuple[int, int, int]) -> HandRead | Exception:
+            n, first, last = job
+            table = tables[n - 1]
+            try:
+                content = [
+                    image_block(table.frame(i)) for i in keyframes(table.grey(first, last), first)
                 ]
-            say(f"{len(jobs)} hand(s) to read")
-
-            def read(job: tuple[int, int, int]) -> HandRead | Exception:
-                n, first, last = job
-                table = tables[n - 1]
-                content = [image_block(table.frame(i)) for i in keyframes(table, first, last)]
                 content.append({"type": "text", "text": HAND_PROMPT})
-                try:
-                    hand = ask(content, HandRead, backend, table.folder / f"hand-{first:05d}.json")
-                except RuntimeError as e:
-                    return e
-                say(f"  table {n} at {first / FPS:.0f}s: read")
-                return hand
+                hand = ask(content, HandRead, backend, table.folder / f"hand-{first:05d}.json")
+            except (ClaudeError, GiveUp) as e:
+                return e
+            say(f"  table {n} at {first / FPS:.0f}s: read")
+            return hand
 
-            reads = list(pool.map(read, jobs))
+        # Each table's first stretch is read first: it shows which game the table plays, and
+        # the rest of a table that isn't 4-card Omaha is not worth reading.
+        opening = [job for job in jobs if job[1] == 0]
+        reads = dict(zip(opening, pool.map(read, opening), strict=True))
+        other_game = {
+            job[0]: hand.hole_cards_per_player
+            for job, hand in reads.items()
+            if isinstance(hand, HandRead) and hand.hole_cards_per_player != 4
+        }
+        rest = [job for job in jobs if job[1] > 0 and job[0] not in other_game]
+        reads |= zip(rest, pool.map(read, rest), strict=True)
 
     good: list[str] = []
     skipped: list[str] = []
-    for (n, first, last), hand in sorted(
-        zip(jobs, reads, strict=False), key=lambda jr: (jr[0][1], jr[0][0])
-    ):
+    notes: list[str] = []
+    unread = failed = 0
+    for (n, first, last), hand in sorted(reads.items(), key=lambda jr: (jr[0][1], jr[0][0])):
         at = f"table {n} at {first / FPS:.0f}s"
+        if isinstance(hand, GiveUp):
+            unread += 1
+            continue
         if isinstance(hand, Exception):
+            failed += 1
             skipped.append(f"# {at}: could not be read ({hand})\n")
             continue
         began = t0 + timedelta(seconds=first / FPS)
+        hand_id = int(began.timestamp()) * 10 + n
         title = (hand.table_title or "").split("|")[-1].strip().replace("'", "")
-        text, problems = format_hand(
-            hand,
-            hand_id=int(began.timestamp()) * 10 + n,
-            table=title or f"Table {n}",
-            started=began,
-            ended=t0 + timedelta(seconds=last / FPS),
-            hero=args.hero,
-            dealt_to=not args.no_dealt_to,
-        )
+        try:
+            text, problems = format_hand(
+                hand,
+                hand_id=hand_id,
+                table=title or f"Table {n}",
+                started=began,
+                ended=t0 + timedelta(seconds=last / FPS),
+                hero=args.hero,
+                dealt_to=not args.no_dealt_to,
+            )
+        except Exception as e:  # noqa: BLE001  a read that makes no sense costs a hand, not the run
+            text, problems = "", [f"the read could not be written out ({type(e).__name__}: {e})"]
         if hand.hole_cards_per_player != 4:
             problems.append(f"{hand.hole_cards_per_player}-card game, not 4-card PLO")
         if problems:
             skipped.append("".join(f"# {at}: {p}\n" for p in problems) + text)
         else:
             good.append(text)
-            for note in hand.uncertain:
-                say(f"  note, {at}: {note}")
+            notes += [f"# Hand #{hand_id}, {at}: {note}\n" for note in hand.uncertain]
+    left_out = len(skipped)
+    for n, cards in sorted(other_game.items()):
+        if more := sum(job[0] == n and job[1] > 0 for job in jobs):
+            skipped.append(
+                f"# table {n}: a {cards}-card game, so its other {more} hand(s) were not read\n"
+            )
+    if notes:
+        skipped.append(
+            "# The hands below were written to the import file, but Claude noted something it\n"
+            "# worked out rather than saw, or could not read clearly. Check these first.\n"
+            + "".join(notes)
+        )
 
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text("\n\n".join(good))
+    output.write_text("\n\n".join(good), encoding="utf-8")
+    skipped_path.write_text("\n\n".join(skipped) or "# No hands were left out.\n", encoding="utf-8")
     say(f"{len(good)} hand(s) written to {output}")
-    if skipped:
-        skipped_path.write_text("\n\n".join(skipped))
-        say(f"{len(skipped)} hand(s) left out, with reasons, in {skipped_path}")
+    say(f"{left_out} hand(s) left out; the reasons, and notes on the written hands, are in")
+    say(f"  {skipped_path}")
+    if gave_up:
+        say(f"Stopped early with {unread} hand(s) still to read. {gave_up[0]}")
+        return 1
+    if failed:
+        say(f"{failed} hand(s) got no usable answer. Run the same command again to retry them.")
+        return 1
+    if not args.work_dir:
+        shutil.rmtree(work, ignore_errors=True)
     return 0
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="replace")  # a Windows console can't print every player name
+    try:
+        return run()
+    except GiveUp as e:
+        say(f"Stopped: {e}")
+    except ClaudeError as e:
+        say(f"Stopped: Claude gave no usable answer ({e}). Run the same command again to retry.")
+    except subprocess.CalledProcessError as e:
+        say(
+            f"Stopped: {Path(e.cmd[0]).name} could not process the recording; its message is above."
+        )
+    except OSError as e:
+        say(f"Stopped: {e}")
+    except KeyboardInterrupt:
+        say("Stopped. Run the same command again to carry on from here.")
+    return 1
 
 
 if __name__ == "__main__":
