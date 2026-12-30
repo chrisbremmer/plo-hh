@@ -307,6 +307,7 @@ def test_failed_requests_are_sorted_into_stop_the_run_or_skip_the_hand():
     assert isinstance(plo_hh.failure("Invalid API key · Please run /login"), plo_hh.GiveUp)
     assert isinstance(plo_hh.failure("Claude AI usage limit reached|1767139200"), plo_hh.GiveUp)
     assert isinstance(plo_hh.failure("Prompt is too long"), plo_hh.ClaudeError)
+    assert isinstance(plo_hh.failure("429 rate_limit_error: rate limit"), plo_hh.ClaudeError)
     assert "carry on" in str(plo_hh.failure("Claude AI usage limit reached"))
 
 

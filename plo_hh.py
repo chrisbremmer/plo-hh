@@ -246,7 +246,7 @@ def failure(text: str, api: bool = False) -> Exception:
             f"Claude Code isn't signed in ({text}). Type claude and press Enter, sign in, type "
             "/exit, then run the same command again."
         )
-    if any(s in low for s in ("usage limit", "rate limit", "rate_limit", "credit balance")):
+    if any(s in low for s in ("usage limit", "credit balance")):
         return GiveUp(
             f"Claude won't take more requests for now ({text}). That is usually your plan's usage "
             "limit: wait for it to reset, then run the same command again to carry on from here."
@@ -900,20 +900,20 @@ def grid_arg(text: str) -> str:
     return text.lower()
 
 
-def claim(work: Path, video: Video, grid: str | None) -> None:
+def claim(work: Path, video: Video) -> None:
     """A work folder holds one recording's frames and reads. Another recording must not pick
     them up, and the folder is deleted after a clean run, so it must be this script's own."""
     tag = work / "recording.json"
-    mine = json.dumps({"name": video.path.name, "bytes": video.path.stat().st_size, "grid": grid})
+    mine = json.dumps({"name": video.path.name, "bytes": video.path.stat().st_size})
     if tag.exists():
         fresh = tag.read_text(encoding="utf-8") == mine
     else:
         fresh = not any(work.iterdir())
     if not fresh:
         raise GiveUp(
-            f"The folder {work} holds something else: the reads of another recording or table "
-            "layout, or files this script didn't make. Delete it, or choose another folder with "
-            "--work-dir, then run again."
+            f"The folder {work} holds something else: the reads of another recording, or files "
+            "this script didn't make. Delete it, or choose another folder with --work-dir, then "
+            "run again."
         )
     tag.write_text(mine, encoding="utf-8")
 
@@ -977,7 +977,7 @@ def run() -> int:
         ) from None
 
     video = probe(video_path)
-    claim(work, video, args.grid)
+    claim(work, video)
     t0 = recording_start(video)
     say(f"{video_path.name}: {video.duration:.0f}s, reading with {backend}")
 
@@ -989,8 +989,9 @@ def run() -> int:
                 "grid, add --grid 2x2 to the command (--grid 1x1 for a single table)."
             )
         say(f"{len(boxes)} table(s) found, cutting out their frames")
+        layout = f"grid{args.grid}-" if args.grid else ""  # a --grid run cuts its own tables
         tables = list(pool.map(
-            lambda nb: cut_table(video, nb[1], work / f"table{nb[0]}"),
+            lambda nb: cut_table(video, nb[1], work / f"{layout}table{nb[0]}"),
             enumerate(boxes, start=1),
         ))  # fmt: skip
         windows = [(n, lo) for n, table in enumerate(tables) for lo in start_windows(table)]
@@ -1027,13 +1028,16 @@ def run() -> int:
             return hand
 
         # Each table's first stretch is read first: it shows which game the table plays, and
-        # the rest of a table that isn't 4-card Omaha is not worth reading.
+        # the rest of a table that isn't 4-card Omaha is not worth reading. A count read with
+        # no cards in view is a guess, and doesn't decide it.
         opening = [job for job in jobs if job[1] == 0]
         reads = dict(zip(opening, pool.map(read, opening), strict=True))
         other_game = {
             job[0]: hand.hole_cards_per_player
             for job, hand in reads.items()
-            if isinstance(hand, HandRead) and hand.hole_cards_per_player != 4
+            if isinstance(hand, HandRead)
+            and hand.hole_cards_per_player != 4
+            and any(len(p.hole_cards) == hand.hole_cards_per_player for p in hand.players)
         }
         rest = [job for job in jobs if job[1] > 0 and job[0] not in other_game]
         reads |= zip(rest, pool.map(read, rest), strict=True)
