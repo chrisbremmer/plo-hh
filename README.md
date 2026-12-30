@@ -286,8 +286,10 @@ Other details:
   `Dealt to <name> [...]` line. Other players' cards appear only if they were shown.
 - Seat numbers count clockwise from wherever the read started, so they are not the client's
   seat numbers. The order of the players and the button are what matter.
-- Usage: a 98-second recording of four tables, two of them 5-card, sent about 200 full
-  screenshots and 270 small ones in 16 requests, roughly 350,000 tokens.
+- Usage, measured on a 98-second recording of four tables (two of them 5-card): 16 requests,
+  about 425,000 input tokens and 18,000 output tokens. A 4-card hand read averaged about
+  52,000 tokens. Looking for hand starts costs about 12,000 tokens per 90 seconds of each
+  table.
 
 ## Using the Anthropic API instead of a Claude plan
 
